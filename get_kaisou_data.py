@@ -35,48 +35,6 @@ const [, mainJsPath, start2Path] = process.argv;
 const mainCode = fs.readFileSync(mainJsPath, 'utf8');
 const start2 = JSON.parse(fs.readFileSync(start2Path, 'utf8'));
 
-// 1. Deobfuscate string table agnostically (independent of variable names and hex offsets)
-const decMatch = mainCode.match(/^function\s+([a-zA-Z0-9_$]+)\s*\(/);
-if (!decMatch) {
-  throw new Error('Failed to locate string decoder function at start of main.js');
-}
-const decName = decMatch[1];
-const idxRotStart = mainCode.indexOf('(function(', decMatch[0].length);
-const idxRotEnd = mainCode.indexOf(',!function(', idxRotStart);
-const idxArrStart = mainCode.lastIndexOf('function ');
-if (idxRotStart < 0 || idxRotEnd < 0 || idxArrStart < 0) {
-  throw new Error('Failed to locate obfuscator wrapper sections in main.js');
-}
-
-const decoderFn = mainCode.slice(0, idxRotStart);
-const rotator = mainCode.slice(idxRotStart, idxRotEnd) + ');';
-const arrayFn = mainCode.slice(idxArrStart);
-
-const decSandbox = {};
-vm.runInNewContext(`${decoderFn}\n${arrayFn}\n${rotator}\nthis.decode = ${decName};`, decSandbox);
-
-const aliasSet = new Set([decName]);
-let changed = true;
-while (changed) {
-  changed = false;
-  for (const m of mainCode.matchAll(/\b(_0x[0-9a-f]+)\s*=\s*(_0x[0-9a-f]+)\b/g)) {
-    if (aliasSet.has(m[2]) && !aliasSet.has(m[1])) {
-      aliasSet.add(m[1]);
-      changed = true;
-    }
-  }
-}
-
-const body = mainCode.slice(idxRotEnd, idxArrStart);
-const decoded = body.replace(/\b(_0x[0-9a-f]+)\((0x[0-9a-f]+)\)/g, (full, fn, hex) => {
-  if (!aliasSet.has(fn)) return full;
-  try {
-    const val = decSandbox.decode(parseInt(hex, 16));
-    if (typeof val === 'string') return JSON.stringify(val);
-  } catch (e) {}
-  return full;
-});
-
 function extractBalanced(src, openIdx, openCh, closeCh) {
   let depth = 0;
   let inStr = null;
@@ -108,6 +66,106 @@ function extractBalanced(src, openIdx, openCh, closeCh) {
   }
   throw new Error(`Unbalanced ${openCh}${closeCh} starting at index ${openIdx}`);
 }
+
+function extractFunctionDecl(src, fnName) {
+  const re = new RegExp(`\\bfunction\\s+${fnName}\\s*\\(`);
+  const m = src.match(re);
+  if (!m) {
+    throw new Error(`Failed to locate function ${fnName} in main.js`);
+  }
+  const parenOpen = m.index + m[0].length - 1;
+  const params = extractBalanced(src, parenOpen, '(', ')');
+  const braceStart = src.indexOf('{', parenOpen + params.length);
+  const body = extractBalanced(src, braceStart, '{', '}');
+  const end = braceStart + body.length;
+  return { start: m.index, end, text: src.slice(m.index, end) };
+}
+
+// 1. Deobfuscate string table agnostically (independent of variable names, hex offsets, and wrapper order)
+const rotRe = /\(function\s*\(\s*(_0x[0-9a-f]+)\s*,\s*(_0x[0-9a-f]+)\s*\)\s*\{/g;
+let rotMatch = null;
+let fnStart = -1;
+let callOpen = -1;
+let callArgs = '';
+let arrName = '';
+let decName = '';
+
+while ((rotMatch = rotRe.exec(mainCode)) !== null) {
+  const candidateFnStart = rotMatch.index + 1;
+  const braceStart = rotMatch.index + rotMatch[0].length - 1;
+  let candidateBody;
+  try {
+    candidateBody = extractBalanced(mainCode, braceStart, '{', '}');
+  } catch (_) {
+    continue;
+  }
+  if (!candidateBody.includes('parseInt(') || !candidateBody.includes('while(')) {
+    continue;
+  }
+  const candidateCallOpen = mainCode.indexOf('(', braceStart + candidateBody.length);
+  if (candidateCallOpen < 0) continue;
+  let candidateCallArgs;
+  try {
+    candidateCallArgs = extractBalanced(mainCode, candidateCallOpen, '(', ')');
+  } catch (_) {
+    continue;
+  }
+  const arrMatch = candidateCallArgs.match(/^\(\s*(_0x[0-9a-f]+)\s*,/);
+  if (!arrMatch) continue;
+  const parseCallMatch = candidateBody.match(/parseInt\s*\(\s*(_0x[0-9a-f]+)\s*\(/);
+  if (!parseCallMatch) continue;
+
+  const calledFn = parseCallMatch[1];
+  const aliasMatch = candidateBody.match(new RegExp(`\\b${calledFn}\\s*=\\s*(_0x[0-9a-f]+)\\b`));
+  fnStart = candidateFnStart;
+  callOpen = candidateCallOpen;
+  callArgs = candidateCallArgs;
+  arrName = arrMatch[1];
+  decName = aliasMatch ? aliasMatch[1] : calledFn;
+  break;
+}
+
+if (!rotMatch) {
+  throw new Error('Failed to locate string-array rotator IIFE in main.js');
+}
+
+const rotatorText = '(' + mainCode.slice(fnStart, callOpen + callArgs.length) + ');';
+const decDecl = extractFunctionDecl(mainCode, decName);
+const arrDecl = extractFunctionDecl(mainCode, arrName);
+
+const decSandbox = {};
+vm.runInNewContext(`${decDecl.text}\n${arrDecl.text}\n${rotatorText}\nthis.decode = ${decName};`, decSandbox);
+
+const spans = [
+  { start: rotMatch.index, end: callOpen + callArgs.length },
+  { start: decDecl.start, end: decDecl.end },
+  { start: arrDecl.start, end: arrDecl.end },
+].sort((a, b) => b.start - a.start);
+let body = mainCode;
+for (const sp of spans) {
+  body = body.slice(0, sp.start) + body.slice(sp.end);
+}
+
+const aliasSet = new Set([decName]);
+let changed = true;
+while (changed) {
+  changed = false;
+  for (const m of body.matchAll(/\b(_0x[0-9a-f]+)\s*=\s*(_0x[0-9a-f]+)\b/g)) {
+    if (aliasSet.has(m[2]) && !aliasSet.has(m[1])) {
+      aliasSet.add(m[1]);
+      changed = true;
+    }
+  }
+}
+
+const decoded = body.replace(/\b(_0x[0-9a-f]+)\((0x[0-9a-f]+)\)/g, (full, fn, hex) => {
+  if (!aliasSet.has(fn)) return full;
+  try {
+    const val = decSandbox.decode(parseInt(hex, 16));
+    if (typeof val === 'string') return JSON.stringify(val);
+  } catch (e) {}
+  return full;
+});
 
 // 2. Extract ShipUpgradeModel class body
 const mUpModel = decoded.match(/\["ShipUpgradeModel"\]=class\s*\{/);
